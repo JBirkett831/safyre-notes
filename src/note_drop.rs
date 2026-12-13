@@ -37,7 +37,11 @@ impl NoteDrop {
     pub fn new_note(width: f32, scale: f32) -> NoteDrop {
         NoteDrop {
             path: None,
-            editor: NoteEditor::new("", width, scale),
+            editor: {
+                let mut e = NoteEditor::new("", width, scale);
+                e.show_caret = false; // the caret starts in the title
+                e
+            },
             loaded_mtime: None,
             dirty_since: None,
             notice: None,
@@ -49,12 +53,12 @@ impl NoteDrop {
     /// An empty note that will be saved as `path` (a file that doesn't
     /// exist yet, e.g. `safyre-notes ideas.md`).
     pub fn new_at(path: PathBuf, width: f32, scale: f32) -> NoteDrop {
-        NoteDrop {
-            title: title_of_path(&path),
-            editing_title: false,
-            path: Some(path),
-            ..NoteDrop::new_note(width, scale)
-        }
+        let mut n = NoteDrop::new_note(width, scale);
+        n.title = title_of_path(&path);
+        n.editing_title = false;
+        n.editor.show_caret = true;
+        n.path = Some(path);
+        n
     }
 
     pub fn open(note: &NoteFile, width: f32, scale: f32) -> NoteDrop {
@@ -80,6 +84,7 @@ impl NoteDrop {
     /// Puts the caret in the title.
     pub fn edit_title(&mut self) {
         self.editing_title = true;
+        self.editor.show_caret = false;
     }
 
     /// Typing (or pasting) into the title: one line, no control characters.
@@ -99,6 +104,7 @@ impl NoteDrop {
         if !std::mem::take(&mut self.editing_title) {
             return false;
         }
+        self.editor.show_caret = true;
         let want = self.title.trim().to_string();
         let Some(path) = self.path.clone() else {
             // Not saved yet: the title names the file on its first save.
@@ -177,6 +183,7 @@ impl NoteDrop {
     /// Saves now; true when nothing unsaved is left (the drop may close or
     /// its note may be renamed).
     pub fn save_before_leaving(&mut self, folder: &Folder) -> bool {
+        self.leave_title(folder, Instant::now());
         self.flush(folder);
         !self.is_dirty()
     }

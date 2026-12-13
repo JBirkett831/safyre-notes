@@ -258,6 +258,7 @@ impl App {
     /// Saves every open note (the app is going away).
     fn save_all(&mut self) {
         for w in self.notes.values_mut() {
+            w.note.leave_title(&self.folder, Instant::now());
             w.note.flush(&self.folder);
         }
     }
@@ -486,6 +487,41 @@ impl App {
         let Some(w) = self.notes.get_mut(&id) else {
             return;
         };
+        if w.note.editing_title {
+            match &event.logical_key {
+                Key::Character(c) if ctrl => match c.as_str() {
+                    "w" => return self.close(id, el),
+                    "q" => return self.quit(el),
+                    "n" => return self.open(None, el),
+                    "f" => return self.show_home(el),
+                    "v" => {
+                        if let Some(t) = paste_from_clipboard() {
+                            w.note.type_title(&t);
+                        }
+                    }
+                    _ => {}
+                },
+                Key::Named(
+                    NamedKey::Enter | NamedKey::Tab | NamedKey::ArrowDown | NamedKey::Escape,
+                ) => {
+                    if w.note.leave_title(&self.folder, now) {
+                        self.refresh_home();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => w.note.title_backspace(),
+                _ if !self.mods.alt_key() && !self.mods.super_key() => {
+                    if let Some(t) = event.text.as_ref() {
+                        w.note.type_title(t);
+                    }
+                }
+                _ => {}
+            }
+            let Some(w) = self.notes.get_mut(&id) else {
+                return;
+            };
+            w.gpu.window.request_redraw();
+            return;
+        }
         let mv = |motion| Edit::Move {
             motion,
             select: shift,
@@ -672,7 +708,9 @@ impl ApplicationHandler<Ask> for App {
             WindowEvent::ScaleFactorChanged { .. } => w.gpu.window.request_redraw(),
             WindowEvent::RedrawRequested => Self::draw(w),
             WindowEvent::Focused(false) => {
-                if w.note.flush(&self.folder).is_some() {
+                let moved = w.note.leave_title(&self.folder, Instant::now());
+                w.gpu.window.request_redraw();
+                if w.note.flush(&self.folder).is_some() || moved {
                     self.refresh_home();
                 }
             }
@@ -689,6 +727,24 @@ impl ApplicationHandler<Ask> for App {
                 ..
             } => {
                 w.pressed = state == ElementState::Pressed;
+                if w.pressed && note_view::in_title(lw, lh, w.cursor.1) {
+                    w.pressed = false;
+                    w.note.edit_title();
+                    w.gpu.window.request_redraw();
+                    return;
+                }
+                if w.pressed && w.note.editing_title {
+                    if w.note.leave_title(&self.folder, Instant::now()) {
+                        self.refresh_home();
+                    }
+                    let Some(w) = self.notes.get_mut(&id) else {
+                        return;
+                    };
+                    w.gpu.window.request_redraw();
+                }
+                let Some(w) = self.notes.get_mut(&id) else {
+                    return;
+                };
                 if w.pressed {
                     let now = Instant::now();
                     let (x, y) = (w.cursor.0 - tx, w.cursor.1 - ty);

@@ -77,6 +77,8 @@ pub struct NoteEditor {
     redo: Vec<(String, Cursor)>,
     /// The last change was typing inside a word: the next letter joins it.
     in_word: bool,
+    /// Draw the caret (off while typing in the title).
+    pub show_caret: bool,
 }
 
 /// How many steps Undo can go back.
@@ -106,6 +108,7 @@ impl NoteEditor {
             undo: Vec::new(),
             redo: Vec::new(),
             in_word: false,
+            show_caret: true,
         };
         e.restyle();
         e
@@ -310,11 +313,12 @@ impl NoteEditor {
             rgba: vec![0; (w * h * 4) as usize],
         };
         let fonts = &mut self.fonts;
+        let caret = if self.show_caret { INK } else { HIDDEN };
         self.editor.draw(
             fonts,
             &mut self.cache,
             INK,
-            INK,
+            caret,
             Color::rgba(0x6f, 0xa8, 0xdc, 0x55),
             INK,
             |x, y, cw, ch, c| fill(&mut img, x, y, cw as i32, ch as i32, c),
