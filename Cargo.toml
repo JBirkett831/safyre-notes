@@ -18,6 +18,7 @@ glow = "0.16"
 fontdue = "0.9.5"
 resvg = "0.45"
 png = "0.17"
+signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

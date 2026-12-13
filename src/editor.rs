@@ -39,6 +39,8 @@ pub enum Edit {
         select: bool,
     },
     SelectAll,
+    Undo,
+    Redo,
 }
 
 /// What a click did.
@@ -70,7 +72,15 @@ pub struct NoteEditor {
     cache: SwashCache,
     editor: Editor<'static>,
     scale: f32,
+    /// Text and caret before each change, newest last.
+    undo: Vec<(String, Cursor)>,
+    redo: Vec<(String, Cursor)>,
+    /// The last change was typing inside a word: the next letter joins it.
+    in_word: bool,
 }
+
+/// How many steps Undo can go back.
+const UNDO_STEPS: usize = 500;
 
 impl NoteEditor {
     /// An editor holding `text`, wrapping at `width` logical px.
@@ -93,6 +103,9 @@ impl NoteEditor {
             cache: SwashCache::new(),
             editor: Editor::new(buffer),
             scale,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            in_word: false,
         };
         e.restyle();
         e
@@ -111,8 +124,21 @@ impl NoteEditor {
 
     /// Applies one editing step; true when the text changed.
     pub fn edit(&mut self, edit: Edit) -> bool {
-        let before = self.text();
         match edit {
+            Edit::Undo => return self.step_back(true),
+            Edit::Redo => return self.step_back(false),
+            _ => {}
+        }
+        let before = self.text();
+        let caret = self.editor.cursor();
+        // A letter typed right after another joins its undo step; a space
+        // ends the word.
+        let typed = match &edit {
+            Edit::Insert(t) if t.chars().count() == 1 => t.chars().next(),
+            _ => None,
+        };
+        match edit {
+            Edit::Undo | Edit::Redo => unreachable!(),
             Edit::Insert(s) => {
                 self.editor.delete_selection();
                 self.editor.insert_string(&s.replace("\r\n", "\n"), None);
@@ -143,9 +169,48 @@ impl NoteEditor {
         }
         let changed = self.text() != before;
         if changed {
+            if !(typed.is_some() && self.in_word) {
+                self.remember(before, caret);
+            }
             self.restyle();
         }
+        self.in_word = changed && typed.is_some_and(|c| !c.is_whitespace());
         changed
+    }
+
+    /// Keeps `text` (as it was before a change) for Undo.
+    fn remember(&mut self, text: String, caret: Cursor) {
+        self.undo.push((text, caret));
+        if self.undo.len() > UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Undo (`back`) or Redo; true when the text changed.
+    fn step_back(&mut self, back: bool) -> bool {
+        let now = (self.text(), self.editor.cursor());
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some((text, caret)) = from.pop() else {
+            return false;
+        };
+        to.push(now);
+        self.editor
+            .with_buffer_mut(|b| b.set_text(&text, &base(), Shaping::Advanced, None));
+        self.restyle();
+        let caret = self.editor.with_buffer(|b| {
+            let line = caret.line.min(b.lines.len().saturating_sub(1));
+            let len = b.lines.get(line).map_or(0, |l| l.text().len());
+            Cursor::new(line, caret.index.min(len))
+        });
+        self.editor.set_selection(Selection::None);
+        self.editor.set_cursor(caret);
+        self.in_word = false;
+        true
     }
 
     /// The selected text.
@@ -156,6 +221,9 @@ impl NoteEditor {
     /// Removes and returns the selected text.
     pub fn cut(&mut self) -> Option<String> {
         let s = self.copy()?;
+        let (before, caret) = (self.text(), self.editor.cursor());
+        self.remember(before, caret);
+        self.in_word = false;
         self.editor.delete_selection();
         self.restyle();
         Some(s)
@@ -169,6 +237,9 @@ impl NoteEditor {
                 .editor
                 .with_buffer(|b| b.lines[line].text().to_string());
             if let Some(new) = markup::toggle_task(&text) {
+                let (before, caret) = (self.text(), self.editor.cursor());
+                self.remember(before, caret);
+                self.in_word = false;
                 self.set_line(line, &new);
                 return Click::ToggledTask;
             }
@@ -516,6 +587,45 @@ mod tests {
         });
         e.edit(Edit::Enter);
         assert_eq!(e.text(), "-\n milk");
+    }
+
+    #[test]
+    fn undo_brings_back_a_replaced_note() {
+        let mut e = ed("Long note\nwith lines");
+        e.edit(Edit::SelectAll);
+        e.edit(Edit::Insert("x".into()));
+        assert_eq!(e.text(), "x");
+        assert!(e.edit(Edit::Undo));
+        assert_eq!(e.text(), "Long note\nwith lines");
+        assert!(e.edit(Edit::Redo));
+        assert_eq!(e.text(), "x");
+    }
+
+    #[test]
+    fn typing_a_word_undoes_as_one_step() {
+        let mut e = ed("");
+        for c in ["h", "i", " ", "y", "o"] {
+            e.edit(Edit::Insert(c.into()));
+        }
+        e.edit(Edit::Undo);
+        assert_eq!(e.text(), "hi ");
+        e.edit(Edit::Undo);
+        assert_eq!(e.text(), "");
+        assert!(!e.edit(Edit::Undo), "nothing left to undo");
+    }
+
+    #[test]
+    fn undo_covers_cut_and_tick_boxes() {
+        let mut e = ed("- [ ] a\nbc");
+        let (x, y) = e.checkbox_centre(0).unwrap();
+        e.click(x, y, false);
+        assert_eq!(e.text(), "- [x] a\nbc");
+        e.edit(Edit::Undo);
+        assert_eq!(e.text(), "- [ ] a\nbc");
+        e.edit(Edit::SelectAll);
+        e.cut();
+        e.edit(Edit::Undo);
+        assert_eq!(e.text(), "- [ ] a\nbc");
     }
 
     #[test]

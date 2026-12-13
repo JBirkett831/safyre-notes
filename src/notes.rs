@@ -126,7 +126,9 @@ impl Folder {
         text: &str,
         loaded_mtime: Option<SystemTime>,
     ) -> io::Result<Saved> {
-        fs::create_dir_all(&self.root)?;
+        if path.parent() == Some(self.root.as_path()) {
+            fs::create_dir_all(&self.root)?;
+        }
         let on_disk = fs::metadata(path).and_then(|m| m.modified()).ok();
         let changed = match (loaded_mtime, on_disk) {
             (Some(loaded), Some(now)) => loaded != now,
@@ -139,10 +141,11 @@ impl Folder {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let copy = self.unique_path(&format!("{stem} (copy)"), None);
-            let mtime = write_atomic(&self.root, &copy, text)?;
+            fs::create_dir_all(&self.root)?;
+            let mtime = write_atomic(&copy, text)?;
             return Ok(Saved::Conflict { copy, mtime });
         }
-        let mtime = write_atomic(&self.root, path, text)?;
+        let mtime = write_atomic(path, text)?;
         Ok(Saved::Written(path.to_path_buf(), mtime))
     }
 
@@ -192,17 +195,24 @@ pub fn read_note(path: &Path) -> Option<NoteFile> {
     })
 }
 
-/// Writes through a temp file in `dir` and renames it over `path`.
-fn write_atomic(dir: &Path, path: &Path, text: &str) -> io::Result<SystemTime> {
+/// Writes through a temp file beside the real file (following a symlink)
+/// and renames it over it, keeping the file's permissions.
+fn write_atomic(path: &Path, text: &str) -> io::Result<SystemTime> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".safyre-notes-{}-{n}.tmp", std::process::id()));
+    let perms = fs::metadata(&target).ok().map(|m| m.permissions());
     let result = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        fs::metadata(path)?.modified()
+        if let Some(p) = perms {
+            fs::set_permissions(&tmp, p)?;
+        }
+        fs::rename(&tmp, &target)?;
+        fs::metadata(&target)?.modified()
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -340,6 +350,56 @@ mod tests {
             Saved::Written(..)
         ));
         assert_eq!(fs::read_to_string(&p).unwrap(), "v2");
+    }
+
+    #[test]
+    fn saving_a_note_kept_elsewhere_writes_beside_it() {
+        let (d, f) = folder();
+        let other = d.path().join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        let p = other.join("x.md");
+        fs::write(&p, "v1").unwrap();
+        let m = fs::metadata(&p).unwrap().modified().unwrap();
+        assert!(matches!(
+            f.save(&p, "v2", Some(m)).unwrap(),
+            Saved::Written(..)
+        ));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "v2");
+        assert!(!f.root.exists(), "the notes folder isn't made for it");
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1, "no temp left");
+    }
+
+    #[test]
+    fn save_keeps_the_files_permissions() {
+        let (_d, f) = folder();
+        write(&f, "p.md", b"v1");
+        let p = f.root.join("p.md");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let m = fs::metadata(&p).unwrap().modified().unwrap();
+        f.save(&p, "v2", Some(m)).unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn save_writes_through_a_symlink() {
+        let (d, f) = folder();
+        let real = d.path().join("real.md");
+        fs::write(&real, "v1").unwrap();
+        fs::create_dir_all(&f.root).unwrap();
+        let link = f.root.join("link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let m = fs::metadata(&link).unwrap().modified().unwrap();
+        f.save(&link, "v2", Some(m)).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "v2");
     }
 
     #[test]

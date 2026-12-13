@@ -36,6 +36,8 @@ use crate::{
 
 pub const APP_ID: &str = "safyre-notes";
 const DOUBLE_CLICK_MS: u128 = 400;
+/// Said on the start drop when an open note can't be saved before a rename.
+const SAVE_FIRST: &str = "That note can't be saved right now, so it wasn't renamed.";
 
 /// What to open first.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +97,18 @@ pub fn run(start: Start) -> anyhow::Result<()> {
         None => None,
     };
     let el = EventLoop::<Ask>::with_user_event().build()?;
+    // Logging out or shutting down: save every note before going.
+    let quit = el.create_proxy();
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ])?;
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = quit.send_event(Ask::Quit);
+        }
+    });
     if let Some(c) = claim {
         let proxy: EventLoopProxy<Ask> = el.create_proxy();
         single::listen(c, move |a| {
@@ -201,8 +215,13 @@ impl App {
     }
 
     fn close(&mut self, id: WindowId, el: &ActiveEventLoop) {
-        if let Some(mut w) = self.notes.remove(&id) {
-            w.note.flush(&self.folder);
+        if let Some(w) = self.notes.get_mut(&id) {
+            if !w.note.save_before_leaving(&self.folder) {
+                // Couldn't save: keep the drop (and the text) open; it says why.
+                w.gpu.window.request_redraw();
+                return;
+            }
+            self.notes.remove(&id);
             self.refresh_home();
         }
         if self.home.as_ref().is_some_and(|h| h.gpu.window.id() == id) {
@@ -210,6 +229,13 @@ impl App {
         }
         if self.notes.is_empty() && self.home.is_none() {
             el.exit();
+        }
+    }
+
+    /// Saves every open note (the app is going away).
+    fn save_all(&mut self) {
+        for w in self.notes.values_mut() {
+            w.note.flush(&self.folder);
         }
     }
 
@@ -265,8 +291,18 @@ impl App {
                 p,
             )
             && let Some(w) = self.notes.get_mut(&id)
+            && !w.note.save_before_leaving(&self.folder)
+            && matches!(act, Act::Rename(_))
         {
-            w.note.flush(&self.folder);
+            // Its newest text isn't saved yet: renaming would reload the
+            // drop from the file and lose it.
+            w.gpu.window.request_redraw();
+            if let Some(h) = &mut self.home {
+                h.home.menu = None;
+                h.home.notice = Some(SAVE_FIRST.into());
+                h.gpu.window.request_redraw();
+            }
+            return;
         }
         let Some(h) = &mut self.home else { return };
         let cmd = h.home.act(act);
@@ -305,8 +341,13 @@ impl App {
                             p,
                         )
                         && let Some(w) = self.notes.get_mut(&id)
+                        && !w.note.save_before_leaving(&self.folder)
                     {
-                        w.note.flush(&self.folder);
+                        if let Some(h) = &mut self.home {
+                            h.home.renaming = None;
+                            h.home.notice = Some(SAVE_FIRST.into());
+                        }
+                        return;
                     }
                     let Some(h) = &mut self.home else { return };
                     let cmd = h.home.commit_rename();
@@ -432,6 +473,9 @@ impl App {
                 "n" => return self.open(None, el),
                 "f" => return self.show_home(el),
                 "a" => Some(Edit::SelectAll),
+                "z" if shift => Some(Edit::Redo),
+                "Z" | "y" => Some(Edit::Redo),
+                "z" => Some(Edit::Undo),
                 "c" => {
                     if let Some(s) = w.note.editor.copy() {
                         copy_to_clipboard(&s);
@@ -523,6 +567,10 @@ impl ApplicationHandler<Ask> for App {
             Ask::Show => self.show_home(el),
             Ask::New => self.open(None, el),
             Ask::Open(p) => self.open(Some(p), el),
+            Ask::Quit => {
+                self.save_all();
+                el.exit();
+            }
         }
     }
 
@@ -608,13 +656,18 @@ impl ApplicationHandler<Ask> for App {
         }
     }
 
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.save_all();
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let mut saved = false;
         for w in self.notes.values_mut() {
-            if w.note.tick(now, &self.folder).is_some() {
+            if w.note.due().is_some_and(|t| now >= t) {
+                saved |= w.note.tick(now, &self.folder).is_some();
+                // Redraw either way: a failed save shows its notice.
                 w.gpu.window.request_redraw();
-                saved = true;
             }
         }
         if saved {

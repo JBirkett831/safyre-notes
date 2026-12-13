@@ -101,6 +101,13 @@ impl NoteDrop {
         }
     }
 
+    /// Saves now; true when nothing unsaved is left (the drop may close or
+    /// its note may be renamed).
+    pub fn save_before_leaving(&mut self, folder: &Folder) -> bool {
+        self.flush(folder);
+        !self.is_dirty()
+    }
+
     /// Saves now if there is anything to save. A new note with no words is
     /// never written. On failure the text stays here, still unsaved.
     pub fn flush(&mut self, folder: &Folder) -> Option<Saved> {
@@ -133,6 +140,8 @@ impl NoteDrop {
             }
             Err(_) => {
                 self.notice = Some(CANT_SAVE_NOTICE.into());
+                // Try again later, not on every turn of the event loop.
+                self.dirty_since = Some(Instant::now());
                 None
             }
         }
@@ -279,6 +288,36 @@ mod tests {
         // Still dirty: the next save tries again and clears the notice.
         assert!(n.flush(&f).is_some());
         assert!(n.notice.is_none());
+    }
+
+    #[test]
+    fn a_note_that_cannot_save_cannot_close() {
+        let (_d, f) = setup();
+        fs::create_dir_all(&f.root).unwrap();
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o500)).unwrap();
+        let mut n = NoteDrop::new_note(400.0, 1.0);
+        type_text(&mut n, "Keep me", Instant::now());
+        let ok = n.save_before_leaving(&f);
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!ok, "unsaved text: the drop must stay open");
+        assert!(
+            n.save_before_leaving(&f),
+            "saves once the folder is writable"
+        );
+    }
+
+    #[test]
+    fn failed_autosave_waits_before_trying_again() {
+        let (_d, f) = setup();
+        fs::create_dir_all(&f.root).unwrap();
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o500)).unwrap();
+        let mut n = NoteDrop::new_note(400.0, 1.0);
+        let t0 = Instant::now();
+        type_text(&mut n, "x", t0);
+        let t1 = t0 + SAVE_AFTER;
+        assert!(n.tick(t1, &f).is_none());
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(n.due().unwrap() > t1, "no busy retry loop");
     }
 
     #[test]

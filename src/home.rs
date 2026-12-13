@@ -179,11 +179,16 @@ impl Home {
         if title.is_empty() || title == title_of(&note.text) {
             return Cmd::None;
         }
-        let text = retitle(&note.text, &title);
-        let result = self
-            .folder
-            .save(&path, &text, Some(note.modified))
-            .and_then(|_| self.folder.rename(&path, &title));
+        // A file that isn't valid text keeps its bytes: only its name changes.
+        let retitled = if note.lossy {
+            Ok(())
+        } else {
+            let text = retitle(&note.text, &title);
+            self.folder
+                .save(&path, &text, Some(note.modified))
+                .map(|_| ())
+        };
+        let result = retitled.and_then(|_| self.folder.rename(&path, &title));
         match result {
             Ok(new) => {
                 self.pins.rename(&file_name(&path), &file_name(&new));
@@ -333,6 +338,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&new).unwrap(), "# New name\nbody");
         assert!(Pins::load(&h.folder.root).is_pinned("New name.md"));
         assert!(h.renaming.is_none());
+    }
+
+    #[test]
+    fn renaming_a_non_utf8_note_keeps_its_bytes() {
+        let (_d, mut h) = setup(&[("Old.md", "Old\ncaf\u{e9}")]);
+        let old = h.folder.root.join("Old.md");
+        fs::write(&old, b"Old\ncaf\xe9 au lait").unwrap();
+        h.act(Act::Rename(old.clone()));
+        h.set_rename_text("New");
+        let cmd = h.commit_rename();
+        let new = h.folder.root.join("New.md");
+        assert_eq!(
+            cmd,
+            Cmd::Renamed {
+                old,
+                new: new.clone()
+            }
+        );
+        assert_eq!(fs::read(&new).unwrap(), b"Old\ncaf\xe9 au lait");
     }
 
     #[test]

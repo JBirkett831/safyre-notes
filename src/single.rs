@@ -21,6 +21,9 @@ pub enum Ask {
     New,
     /// Open this note file (absolute path).
     Open(PathBuf),
+    /// The session is ending (a signal): save everything and quit. Never
+    /// read from the socket.
+    Quit,
 }
 
 pub fn socket_path(runtime: &Path) -> PathBuf {
@@ -91,6 +94,7 @@ pub fn line(a: &Ask) -> String {
         Ask::Show => "show\n".into(),
         Ask::New => "new\n".into(),
         Ask::Open(p) => format!("open {}\n", p.display()),
+        Ask::Quit => String::new(),
     }
 }
 
@@ -117,7 +121,7 @@ pub fn listen(claim: Claim, on: impl Fn(Ask) + Send + 'static) {
         for s in listener.incoming().flatten() {
             let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
             let mut text = String::new();
-            if BufReader::new(s.take(128)).read_line(&mut text).is_ok()
+            if BufReader::new(s.take(8192)).read_line(&mut text).is_ok()
                 && let Some(a) = parse(&text)
             {
                 on(a);
@@ -159,6 +163,32 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ask::Show);
         assert!(claim(d.path()).unwrap().is_none(), "held while running");
+    }
+
+    #[test]
+    fn a_second_start_cannot_ask_the_first_to_quit() {
+        assert_eq!(parse("quit"), None);
+        assert_eq!(parse(&line(&Ask::Quit)), None);
+    }
+
+    #[test]
+    fn a_long_non_ascii_path_arrives_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = socket_path(d.path());
+        let first = claim(d.path()).unwrap().unwrap();
+        let long = PathBuf::from(format!(
+            "/home/ada/Documents/Notes/{}/Café — idées.md",
+            "dossier ".repeat(40)
+        ));
+        assert!(forward(&p, &Ask::Open(long.clone())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen(first, move |a| {
+            let _ = tx.send(a);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ask::Open(long)
+        );
     }
 
     #[test]
