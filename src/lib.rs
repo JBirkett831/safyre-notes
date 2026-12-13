@@ -4,6 +4,8 @@
 pub mod act;
 pub mod app;
 pub mod editor;
+pub mod home;
+pub mod home_view;
 pub mod markup;
 pub mod note_drop;
 pub mod note_view;
@@ -12,5 +14,6 @@ pub mod pins;
 pub mod render;
 pub mod scene;
 pub mod search;
+pub mod single;
 pub mod text;
 pub mod title;

@@ -144,6 +144,14 @@ pub enum Area {
 }
 
 impl Area {
+    /// The area's middle (a band's: its oval's centre).
+    pub fn centre(&self) -> (f32, f32) {
+        match *self {
+            Area::Rect { x, y, w, h } => (x + w / 2.0, y + h / 2.0),
+            Area::Band { oval, .. } => (oval.cx, oval.cy),
+        }
+    }
+
     pub fn contains(&self, px: f32, py: f32) -> bool {
         match *self {
             Area::Rect { x, y, w, h } => px >= x && px <= x + w && py >= y && py <= y + h,

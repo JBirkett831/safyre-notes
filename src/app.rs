@@ -19,12 +19,19 @@ use winit::{
     window::{Window, WindowId},
 };
 
+use winit::event_loop::EventLoopProxy;
+
 use crate::{
+    act::Act,
     editor::{Edit, Motion},
+    home::{Cmd, Home},
+    home_view,
     note_drop::NoteDrop,
     note_view,
     notes::{Folder, read_note},
     render::{Renderer, gpu::Gpu},
+    scene::{Scene, hit},
+    single::{self, Ask},
 };
 
 pub const APP_ID: &str = "safyre-notes";
@@ -48,18 +55,55 @@ struct NoteWin {
     last_click: Option<Instant>,
 }
 
+struct HomeWin {
+    gpu: Gpu,
+    renderer: Renderer,
+    home: Home,
+    scene: Scene,
+    scroll: f32,
+    cursor: (f32, f32),
+}
+
 pub struct App {
     folder: Folder,
+    home: Option<HomeWin>,
     notes: HashMap<WindowId, NoteWin>,
     mods: ModifiersState,
     start: Option<Start>,
 }
 
-/// Runs Safyre Notes until its last drop closes.
+/// Runs Safyre Notes until its last drop closes. A second start hands its
+/// request to the first and exits.
 pub fn run(start: Start) -> anyhow::Result<()> {
-    let el = EventLoop::new()?;
+    let ask = match &start {
+        Start::Home => Ask::Show,
+        Start::NewNote => Ask::New,
+        Start::Note(p) => Ask::Open(p.clone()),
+    };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let claim = match &runtime {
+        Some(r) => match single::claim(r)? {
+            Some(c) => Some(c),
+            None => {
+                let sock = single::socket_path(r);
+                if single::forward_patiently(&sock, &ask, std::time::Duration::from_secs(3)) {
+                    return Ok(());
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let el = EventLoop::<Ask>::with_user_event().build()?;
+    if let Some(c) = claim {
+        let proxy: EventLoopProxy<Ask> = el.create_proxy();
+        single::listen(c, move |a| {
+            let _ = proxy.send_event(a);
+        });
+    }
     let mut app = App {
         folder: Folder::new(Folder::default_root()),
+        home: None,
         notes: HashMap::new(),
         mods: ModifiersState::empty(),
         start: Some(start),
@@ -127,12 +171,226 @@ impl App {
         );
     }
 
+    /// Shows the start drop (opening it if closed).
+    pub fn show_home(&mut self, el: &ActiveEventLoop) {
+        if let Some(h) = &mut self.home {
+            h.home.refresh();
+            h.gpu.window.focus_window();
+            h.gpu.window.request_redraw();
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Safyre Notes")
+            .with_name(APP_ID, APP_ID)
+            .with_inner_size(LogicalSize::new(home_view::SIZE.0, home_view::SIZE.1));
+        match Gpu::create(el, attrs).and_then(|(g, gl)| Ok((g, Renderer::new(gl)?))) {
+            Ok((gpu, renderer)) => {
+                gpu.window.request_redraw();
+                let home = Home::new(self.folder.clone());
+                self.home = Some(HomeWin {
+                    gpu,
+                    renderer,
+                    home,
+                    scene: Scene::default(),
+                    scroll: 0.0,
+                    cursor: (0.0, 0.0),
+                });
+            }
+            Err(e) => eprintln!("safyre-notes: no window: {e:#}"),
+        }
+    }
+
     fn close(&mut self, id: WindowId, el: &ActiveEventLoop) {
         if let Some(mut w) = self.notes.remove(&id) {
             w.note.flush(&self.folder);
+            self.refresh_home();
         }
-        if self.notes.is_empty() {
+        if self.home.as_ref().is_some_and(|h| h.gpu.window.id() == id) {
+            self.home = None;
+        }
+        if self.notes.is_empty() && self.home.is_none() {
             el.exit();
+        }
+    }
+
+    fn refresh_home(&mut self) {
+        if let Some(h) = &mut self.home {
+            h.home.refresh();
+            h.gpu.window.request_redraw();
+        }
+    }
+
+    /// Carries out what the start drop asked for.
+    fn run_cmd(&mut self, cmd: Cmd, el: &ActiveEventLoop) {
+        match cmd {
+            Cmd::None => {}
+            Cmd::Open(p) => self.open(p, el),
+            Cmd::Renamed { old, new } => {
+                let id = find_open(
+                    self.notes
+                        .iter()
+                        .map(|(id, w)| (*id, w.note.path.as_deref())),
+                    &old,
+                );
+                if let (Some(id), Some(note)) = (id, read_note(&new))
+                    && let Some(w) = self.notes.get_mut(&id)
+                {
+                    let (_, _, tw, _) =
+                        note_view::text_rect(note_view::SIZE.0 as f32, note_view::SIZE.1 as f32);
+                    w.note = NoteDrop::open(&note, tw, w.gpu.window.scale_factor() as f32);
+                    w.gpu.window.request_redraw();
+                }
+            }
+            Cmd::Deleted(p) => {
+                // Gone to the Trash: close its drop without saving it back.
+                if let Some(id) = find_open(
+                    self.notes
+                        .iter()
+                        .map(|(id, w)| (*id, w.note.path.as_deref())),
+                    &p,
+                ) {
+                    self.notes.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn home_act(&mut self, act: Act, el: &ActiveEventLoop) {
+        // A rename or delete of an open note: save its drop first.
+        if let Act::Rename(p) | Act::Delete(p) = &act
+            && let Some(id) = find_open(
+                self.notes
+                    .iter()
+                    .map(|(id, w)| (*id, w.note.path.as_deref())),
+                p,
+            )
+            && let Some(w) = self.notes.get_mut(&id)
+        {
+            w.note.flush(&self.folder);
+        }
+        let Some(h) = &mut self.home else { return };
+        let cmd = h.home.act(act);
+        h.gpu.window.request_redraw();
+        self.run_cmd(cmd, el);
+    }
+
+    fn home_key(&mut self, event: &winit::event::KeyEvent, el: &ActiveEventLoop) {
+        let ctrl = self.mods.control_key();
+        let Some(h) = &mut self.home else { return };
+        h.gpu.window.request_redraw();
+        match &event.logical_key {
+            Key::Character(c) if ctrl && c == "n" => self.open(None, el),
+            Key::Character(c) if ctrl && (c == "w" || c == "q") => {
+                let id = h.gpu.window.id();
+                self.close(id, el);
+            }
+            Key::Character(c) if ctrl && c == "f" => {
+                h.home.menu = None;
+            }
+            Key::Named(NamedKey::Escape) => {
+                if h.home.menu.is_none() && h.home.renaming.is_none() && h.home.query.is_empty() {
+                    let id = h.gpu.window.id();
+                    self.close(id, el);
+                } else {
+                    self.home_act(Act::Dismiss, el);
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                if h.home.renaming.is_some() {
+                    if let Some((p, _)) = &h.home.renaming
+                        && let Some(id) = find_open(
+                            self.notes
+                                .iter()
+                                .map(|(id, w)| (*id, w.note.path.as_deref())),
+                            p,
+                        )
+                        && let Some(w) = self.notes.get_mut(&id)
+                    {
+                        w.note.flush(&self.folder);
+                    }
+                    let Some(h) = &mut self.home else { return };
+                    let cmd = h.home.commit_rename();
+                    self.run_cmd(cmd, el);
+                } else if !h.home.query.is_empty() {
+                    let first = h.home.shown().first().map(|n| n.path.clone());
+                    if let Some(p) = first {
+                        self.open(Some(p), el);
+                    }
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                h.home.backspace();
+                h.scroll = 0.0;
+            }
+            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::PageDown) => h.scroll += 120.0,
+            Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::PageUp) => h.scroll -= 120.0,
+            _ if !ctrl && !self.mods.alt_key() && !self.mods.super_key() => {
+                if let Some(t) = event
+                    .text
+                    .as_ref()
+                    .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                {
+                    h.home.type_text(t);
+                    h.scroll = 0.0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_home(h: &mut HomeWin) {
+        h.gpu.make_current();
+        let scale = h.gpu.window.scale_factor() as f32;
+        let size = h.gpu.window.inner_size();
+        let (w, ht) = (size.width as f32 / scale, size.height as f32 / scale);
+        h.renderer.set_scale(scale);
+        h.scene = home_view::build(&h.home, h.scroll, w, ht);
+        h.scroll = h.scroll.clamp(0.0, h.scene.scroll_max);
+        h.renderer
+            .draw(&h.scene, w, ht, (size.width, size.height), 1.0);
+        h.gpu.present();
+    }
+
+    fn home_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        let Some(h) = &mut self.home else { return };
+        let scale = h.gpu.window.scale_factor() as f32;
+        match event {
+            WindowEvent::Resized(s) => {
+                h.gpu.make_current();
+                h.gpu.resize(s.width, s.height);
+                h.gpu.window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => h.gpu.window.request_redraw(),
+            WindowEvent::RedrawRequested => Self::draw_home(h),
+            WindowEvent::Focused(true) => {
+                h.home.refresh();
+                h.gpu.window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                h.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                let target = hit(&h.scene, h.cursor.0, h.cursor.1);
+                let act = match (button, target) {
+                    (MouseButton::Right, Some(Act::Open(p))) => Act::Menu(p),
+                    (MouseButton::Left, Some(a)) => a,
+                    (MouseButton::Left | MouseButton::Right, None) => Act::Dismiss,
+                    _ => return,
+                };
+                self.home_act(act, el);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                h.scroll += match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 60.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32 / scale),
+                };
+                h.gpu.window.request_redraw();
+            }
+            _ => {}
         }
     }
 
@@ -172,6 +430,7 @@ impl App {
             Key::Character(c) if ctrl => match c.as_str() {
                 "w" | "q" => return self.close(id, el),
                 "n" => return self.open(None, el),
+                "f" => return self.show_home(el),
                 "a" => Some(Edit::SelectAll),
                 "c" => {
                     if let Some(s) = w.note.editor.copy() {
@@ -246,31 +505,48 @@ fn paste_from_clipboard() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Ask> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         match self.start.take() {
             Some(Start::Note(p)) => self.open(Some(p), el),
-            Some(Start::NewNote) | Some(Start::Home) => self.open(None, el),
+            Some(Start::NewNote) => self.open(None, el),
+            Some(Start::Home) => self.show_home(el),
             None => {}
         }
-        if self.notes.is_empty() {
+        if self.notes.is_empty() && self.home.is_none() {
             el.exit();
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let WindowEvent::KeyboardInput { event, .. } = &event {
-            if event.state == ElementState::Pressed {
-                self.note_key(id, event, el);
-            }
-            return;
+    fn user_event(&mut self, el: &ActiveEventLoop, ask: Ask) {
+        match ask {
+            Ask::Show => self.show_home(el),
+            Ask::New => self.open(None, el),
+            Ask::Open(p) => self.open(Some(p), el),
         }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.mods = m.state();
             return;
         }
         if matches!(event, WindowEvent::CloseRequested) {
             return self.close(id, el);
+        }
+        let is_home = self.home.as_ref().is_some_and(|h| h.gpu.window.id() == id);
+        if let WindowEvent::KeyboardInput { event, .. } = &event {
+            if event.state == ElementState::Pressed {
+                if is_home {
+                    self.home_key(event, el);
+                } else {
+                    self.note_key(id, event, el);
+                }
+            }
+            return;
+        }
+        if is_home {
+            return self.home_event(el, event);
         }
         let Some(w) = self.notes.get_mut(&id) else {
             return;
@@ -288,8 +564,9 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { .. } => w.gpu.window.request_redraw(),
             WindowEvent::RedrawRequested => Self::draw(w),
             WindowEvent::Focused(false) => {
-                w.note.flush(&self.folder);
-                w.gpu.window.request_redraw();
+                if w.note.flush(&self.folder).is_some() {
+                    self.refresh_home();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 w.cursor = (position.x as f32 / scale, position.y as f32 / scale);
@@ -333,10 +610,15 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
+        let mut saved = false;
         for w in self.notes.values_mut() {
             if w.note.tick(now, &self.folder).is_some() {
                 w.gpu.window.request_redraw();
+                saved = true;
             }
+        }
+        if saved {
+            self.refresh_home();
         }
         match self.notes.values().filter_map(|w| w.note.due()).min() {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
@@ -350,7 +632,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_open_matches_path() {
+    fn open_twice_focuses_existing() {
         let a = WindowId::dummy();
         let p = PathBuf::from("/n/A.md");
         assert_eq!(find_open([(a, Some(p.as_path()))], &p), Some(a));
