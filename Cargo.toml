@@ -1,0 +1,19 @@
+[package]
+name = "safyre-notes"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Safyre Notes: write things down"
+
+[dependencies]
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "safyre-notes"
+path = "src/main.rs"
