@@ -6,7 +6,7 @@ use crate::{
     home::Home,
     scene::{Area, Item, Oval, Scene},
     text::{fit, width},
-    title::title_of,
+    title::title_of_path,
 };
 
 pub const SIZE: (f64, f64) = (640.0, 580.0);
@@ -34,11 +34,10 @@ fn centred(items: &mut Vec<Item>, cx: f32, y: f32, t: &str, size: f32, grey: f32
     text(items, cx - width(t, size) / 2.0, y, t, size, grey);
 }
 
-/// A few words from the note after its title line.
+/// The note's first few words.
 fn snippet(note_text: &str) -> String {
     note_text
         .lines()
-        .skip(1)
         .map(|l| {
             l.trim_start_matches(['#', '-', ' '])
                 .trim_start_matches("[ ] ")
@@ -200,7 +199,7 @@ pub fn build(home: &Home, scroll: f32, w: f32, h: f32) -> Scene {
                 &mut scene.items,
                 x,
                 y + BEAD / 2.0 + 16.0,
-                &fit(&title_of(&note.text), 13.0, CELL_W - 10.0),
+                &fit(&title_of_path(&note.path), 13.0, CELL_W - 10.0),
                 13.0,
                 DARK,
             );
@@ -269,6 +268,11 @@ pub fn build(home: &Home, scroll: f32, w: f32, h: f32) -> Scene {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snippet_starts_at_the_first_line() {
+        assert_eq!(super::snippet("# Heading\n- [ ] milk"), "Heading milk");
+    }
+
     use super::*;
     use crate::{act::Act, home::Home, notes::Folder, scene::hit};
     use std::fs;

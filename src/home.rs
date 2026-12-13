@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 pub use crate::act::Act;
 use crate::{
-    notes::{Folder, NoteFile, read_note},
+    notes::{Folder, NoteFile},
     pins::{self, Pins},
     search,
-    title::title_of,
+    title::title_of_path,
 };
 
 /// What the app must do after a step.
@@ -138,7 +138,7 @@ impl Home {
             }
             Act::Rename(p) => {
                 self.menu = None;
-                let title = read_note(&p).map(|n| title_of(&n.text)).unwrap_or_default();
+                let title = title_of_path(&p);
                 self.renaming = Some((p, title));
                 Cmd::None
             }
@@ -166,39 +166,22 @@ impl Home {
         }
     }
 
-    /// Enter in the rename field: the note's first line and its file take
-    /// the new title. An empty title cancels.
+    /// Enter in the rename field: the note's file takes the new title
+    /// (its text is left alone). An empty title cancels.
     pub fn commit_rename(&mut self) -> Cmd {
         let Some((path, title)) = self.renaming.take() else {
             return Cmd::None;
         };
         let title = title.trim().to_string();
-        let Some(note) = read_note(&path) else {
-            return Cmd::None;
-        };
-        if title.is_empty() || title == title_of(&note.text) {
+        if title.is_empty() || title == title_of_path(&path) {
             return Cmd::None;
         }
-        // A file that isn't valid text keeps its bytes: only its name changes.
-        let retitled = if note.lossy {
-            Ok(())
-        } else {
-            let text = retitle(&note.text, &title);
-            self.folder
-                .save(&path, &text, Some(note.modified))
-                .map(|_| ())
-        };
-        let result = retitled.and_then(|_| self.folder.rename(&path, &title));
+        let result = self.folder.retitle(&path, &title);
+        self.refresh();
         match result {
-            Ok(new) => {
-                self.pins.rename(&file_name(&path), &file_name(&new));
-                let _ = self.pins.save(&self.folder.root);
-                self.refresh();
-                Cmd::Renamed { old: path, new }
-            }
+            Ok(new) => Cmd::Renamed { old: path, new },
             Err(_) => {
                 self.notice = Some("Couldn't rename that note.".into());
-                self.refresh();
                 Cmd::None
             }
         }
@@ -209,24 +192,6 @@ fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// The text with its first line's words replaced by `title` (keeping a
-/// leading `#` mark).
-fn retitle(text: &str, title: &str) -> String {
-    let (first, rest) = text
-        .split_once('\n')
-        .map_or((text, None), |(a, b)| (a, Some(b)));
-    let hashes = first.len() - first.trim_start_matches('#').len();
-    let new_first = if hashes > 0 {
-        format!("{} {title}", &first[..hashes])
-    } else {
-        title.to_string()
-    };
-    match rest {
-        Some(r) => format!("{new_first}\n{r}"),
-        None => new_first,
-    }
 }
 
 #[cfg(test)]
@@ -264,14 +229,14 @@ mod tests {
     fn titles(h: &Home) -> Vec<String> {
         h.shown()
             .iter()
-            .map(|n| crate::title::title_of(&n.text))
+            .map(|n| crate::title::title_of_path(&n.path))
             .collect()
     }
 
     #[test]
     fn lists_newest_first() {
-        let (_d, h) = setup(&[("a.md", "Alpha"), ("b.md", "Beta")]);
-        assert_eq!(titles(&h), ["Beta", "Alpha"]);
+        let (_d, h) = setup(&[("Alpha.md", "# First\nx"), ("Beta.md", "y")]);
+        assert_eq!(titles(&h), ["Beta", "Alpha"], "titles are file names");
     }
 
     #[test]
@@ -290,12 +255,12 @@ mod tests {
     #[test]
     fn search_filters_beads() {
         let (_d, mut h) = setup(&[
-            ("a.md", "Groceries\nmilk"),
-            ("b.md", "Trip"),
-            ("c.md", "Weekly shopping"),
+            ("Groceries.md", "milk"),
+            ("Trip.md", "Shop at the market"),
+            ("Weekly shopping.md", "list"),
         ]);
         h.type_text("sho");
-        assert_eq!(titles(&h), ["Weekly shopping"]);
+        assert_eq!(titles(&h), ["Weekly shopping", "Trip"]);
         h.type_text("");
         h.set_query("milk");
         assert_eq!(titles(&h), ["Groceries"]);
@@ -305,20 +270,20 @@ mod tests {
 
     #[test]
     fn pin_moves_to_top_and_is_saved() {
-        let (_d, mut h) = setup(&[("a.md", "Alpha"), ("b.md", "Beta")]);
-        let a = h.folder.root.join("a.md");
+        let (_d, mut h) = setup(&[("Alpha.md", "x"), ("Beta.md", "y")]);
+        let a = h.folder.root.join("Alpha.md");
         h.act(Act::Menu(a.clone()));
         assert_eq!(h.menu.as_deref(), Some(a.as_path()));
         h.act(Act::Pin(a.clone()));
         assert!(h.menu.is_none());
         assert_eq!(titles(&h), ["Alpha", "Beta"]);
-        assert!(Pins::load(&h.folder.root).is_pinned("a.md"));
+        assert!(Pins::load(&h.folder.root).is_pinned("Alpha.md"));
         h.act(Act::Pin(a));
         assert_eq!(titles(&h), ["Beta", "Alpha"]);
     }
 
     #[test]
-    fn rename_updates_file_title_and_pin() {
+    fn rename_changes_the_file_name_and_pin_not_the_text() {
         let (_d, mut h) = setup(&[("Old.md", "# Old\nbody")]);
         let old = h.folder.root.join("Old.md");
         h.act(Act::Pin(old.clone()));
@@ -335,7 +300,7 @@ mod tests {
             }
         );
         assert!(!old.exists());
-        assert_eq!(fs::read_to_string(&new).unwrap(), "# New name\nbody");
+        assert_eq!(fs::read_to_string(&new).unwrap(), "# Old\nbody");
         assert!(Pins::load(&h.folder.root).is_pinned("New name.md"));
         assert!(h.renaming.is_none());
     }
@@ -377,7 +342,7 @@ mod tests {
         assert_eq!(h.act(Act::Delete(a.clone())), Cmd::Deleted(a.clone()));
         assert!(!a.exists());
         assert!(d.path().join("trashed/a.md").exists());
-        assert_eq!(titles(&h), ["Beta"]);
+        assert_eq!(titles(&h), ["b"]);
         assert!(!Pins::load(&h.folder.root).is_pinned("a.md"));
     }
 

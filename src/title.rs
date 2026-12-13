@@ -1,18 +1,7 @@
-//! A note's title (its first line) and the file name made from it.
+//! A note's title (its file name) and the file name made from a typed title.
 
-/// What a note with no words in its first line is called.
+/// What a note is called until it is given a title.
 pub const NEW_NOTE: &str = "New note";
-
-/// The note's title: its first line, without leading `#`s and spaces.
-pub fn title_of(text: &str) -> String {
-    let first = text.lines().next().unwrap_or("");
-    let t = first.trim_start().trim_start_matches('#').trim();
-    if t.is_empty() {
-        NEW_NOTE.to_string()
-    } else {
-        t.to_string()
-    }
-}
 
 /// A note's title: its file name without `.md`.
 pub fn title_of_path(path: &std::path::Path) -> String {
@@ -55,19 +44,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_strips_hashes() {
-        assert_eq!(title_of("## Plan\nx"), "Plan");
-    }
-
-    #[test]
-    fn title_is_first_line_trimmed() {
-        assert_eq!(title_of("  Shopping  \n- milk"), "Shopping");
-    }
-
-    #[test]
-    fn empty_title_is_new_note() {
-        assert_eq!(title_of(""), "New note");
-        assert_eq!(title_of("#  \nbody"), "New note");
+    fn title_is_the_file_name() {
+        assert_eq!(
+            title_of_path(std::path::Path::new("/n/Trip ideas.md")),
+            "Trip ideas"
+        );
     }
 
     #[test]

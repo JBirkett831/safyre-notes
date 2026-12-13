@@ -1,6 +1,6 @@
 //! Search as you type over every note's title and text.
 
-use crate::{notes::NoteFile, title::title_of};
+use crate::{notes::NoteFile, title::title_of_path};
 
 /// Indexes of the notes matching `query` (case-insensitive), best first:
 /// titles with a word starting with the query, then other title matches,
@@ -15,7 +15,7 @@ pub fn matches(notes: &[NoteFile], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, n)| {
-            let title = title_of(&n.text).to_lowercase();
+            let title = title_of_path(&n.path).to_lowercase();
             let rank = if title
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|w| w.starts_with(&q))
@@ -41,9 +41,13 @@ mod tests {
     use crate::notes::NoteFile;
     use std::{path::PathBuf, time::SystemTime};
 
-    fn note(text: &str) -> NoteFile {
+    fn note(title: &str) -> NoteFile {
+        titled(title, "")
+    }
+
+    fn titled(title: &str, text: &str) -> NoteFile {
         NoteFile {
-            path: PathBuf::from("/n/x.md"),
+            path: PathBuf::from(format!("/n/{title}.md")),
             text: text.into(),
             modified: SystemTime::UNIX_EPOCH,
             lossy: false,
@@ -59,14 +63,14 @@ mod tests {
 
     #[test]
     fn search_case_insensitive() {
-        let notes = [note("Groceries\nMILK"), note("Plan")];
+        let notes = [titled("Groceries", "MILK"), note("Plan")];
         assert_eq!(matches(&notes, "milk"), [0]);
     }
 
     #[test]
     fn search_title_word_start_ranks_first() {
         let notes = [
-            note("Plan\nI went to the shop"),
+            titled("Plan", "I went to the shop"),
             note("Weekly shopping"),
             note("Eshop list"),
         ];
