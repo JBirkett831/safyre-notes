@@ -68,6 +68,20 @@ fn png(path: &Path) -> Option<Raster> {
 
 #[cfg(test)]
 mod tests {
+    /// The app's own icon draws; `SAFYRE_NOTES_ICON_PNG=path` saves it for a look.
+    #[test]
+    fn app_icon_draws() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/safyre-notes.svg");
+        let r = load(&p, 128).expect("draws");
+        assert!(r.rgba.chunks(4).any(|px| px[3] == 255), "not blank");
+        if let Some(out) = std::env::var_os("SAFYRE_NOTES_ICON_PNG") {
+            let f = std::fs::File::create(out).unwrap();
+            let mut e = png::Encoder::new(f, r.width, r.height);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&r.rgba).unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]

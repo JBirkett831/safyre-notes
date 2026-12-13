@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Safyre Notes
+Comment=Write things down
+Exec=safyre-notes %f
+Icon=safyre-notes
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=notes;text;write;todo;list;

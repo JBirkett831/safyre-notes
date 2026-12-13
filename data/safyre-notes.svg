@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Safyre Notes: a note page with a few lines and a tick. A round glass drop, greyscale, like the rest of Safyre.
+       Copyright 2026 The Safyre OS contributors. CC BY-SA 4.0 (see LICENSE-art). -->
+  <defs>
+    <radialGradient id="glass" cx="0.4" cy="0.36" r="0.68">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#ececea"/>
+      <stop offset="1" stop-color="#c4c4c2"/>
+    </radialGradient>
+  </defs>
+  <circle cx="64" cy="64" r="56" fill="url(#glass)" stroke="#b4b4b2" stroke-width="2"/>
+  <circle cx="64" cy="64" r="51" fill="none" stroke="#ffffff" stroke-width="1.5" opacity="0.9"/>
+  <ellipse cx="44" cy="34" rx="15" ry="7" fill="#ffffff" opacity="0.8" transform="rotate(-24 44 34)"/>
+  <rect x="41" y="34" width="46" height="60" rx="7" fill="#2a2a2a"/>
+  <g stroke="#f2f2f0" stroke-linecap="round" stroke-width="4">
+    <line x1="50" y1="48" x2="78" y2="48"/>
+    <line x1="50" y1="60" x2="74" y2="60"/>
+    <line x1="61" y1="74" x2="78" y2="74"/>
+  </g>
+  <circle cx="53" cy="74" r="4" fill="none" stroke="#f2f2f0" stroke-width="2.5"/>
+</svg>
