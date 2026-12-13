@@ -9,6 +9,15 @@ description = "Safyre Notes: write things down"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+cosmic-text = "0.19.0"
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+glow = "0.16"
+fontdue = "0.9.5"
+resvg = "0.45"
+png = "0.17"
 
 [dev-dependencies]
 tempfile = "3"

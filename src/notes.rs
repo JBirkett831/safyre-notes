@@ -173,7 +173,8 @@ impl Folder {
     }
 }
 
-fn read_note(path: &Path) -> Option<NoteFile> {
+/// Reads one note file (None: missing, a folder, or unreadable).
+pub fn read_note(path: &Path) -> Option<NoteFile> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
