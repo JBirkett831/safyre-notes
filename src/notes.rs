@@ -10,7 +10,13 @@ use std::{
     time::SystemTime,
 };
 
-use crate::title::file_stem_for;
+use crate::{pins::Pins, title::file_stem_for};
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
 
 /// One note file as read from disk.
 #[derive(Debug, Clone)]
@@ -150,15 +156,50 @@ impl Folder {
     }
 
     /// Renames a note's file after a new title; returns the new path.
+    /// Never replaces another file, even one made a moment ago.
     pub fn rename(&self, path: &Path, new_title: &str) -> io::Result<PathBuf> {
         let new = self.unique_path(&file_stem_for(new_title), Some(path));
         if new != path {
-            if new.exists() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "name taken"));
+            // A hard link fails if the name is taken, where rename would
+            // silently replace it. Drives without hard links fall back to
+            // a plain check and rename.
+            match fs::hard_link(path, &new) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || new.exists() => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    fs::rename(path, &new)?;
+                    return Ok(new);
+                }
             }
-            fs::rename(path, &new)?;
+            if let Err(e) = fs::remove_file(path) {
+                let _ = fs::remove_file(&new);
+                return Err(e);
+            }
         }
         Ok(new)
+    }
+
+    /// For a note whose file follows its title: renames the file if the
+    /// title changed, moving its pin along. On any failure the note keeps
+    /// its old name.
+    pub fn retitle(&self, path: &Path, title: &str) -> PathBuf {
+        if path.parent() != Some(self.root.as_path()) || !path.exists() {
+            return path.to_path_buf();
+        }
+        match self.rename(path, title) {
+            Ok(new) if new != path => {
+                let mut pins = Pins::load(&self.root);
+                let (old, new_name) = (file_name(path), file_name(&new));
+                if pins.is_pinned(&old) {
+                    pins.rename(&old, &new_name);
+                    let _ = pins.save(&self.root);
+                }
+                new
+            }
+            _ => path.to_path_buf(),
+        }
     }
 
     /// Moves a note to the Trash (`gio trash`).

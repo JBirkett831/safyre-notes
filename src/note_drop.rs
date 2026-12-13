@@ -26,6 +26,8 @@ pub struct NoteDrop {
     dirty_since: Option<Instant>,
     /// A one-line message shown in the drop.
     pub notice: Option<String>,
+    /// A note started in this drop: its file is renamed to follow its title.
+    follows_title: bool,
 }
 
 impl NoteDrop {
@@ -36,6 +38,17 @@ impl NoteDrop {
             loaded_mtime: None,
             dirty_since: None,
             notice: None,
+            follows_title: true,
+        }
+    }
+
+    /// An empty note that will be saved as `path` (a file that doesn't
+    /// exist yet, e.g. `safyre-notes ideas.md`).
+    pub fn new_at(path: PathBuf, width: f32, scale: f32) -> NoteDrop {
+        NoteDrop {
+            path: Some(path),
+            follows_title: false,
+            ..NoteDrop::new_note(width, scale)
         }
     }
 
@@ -46,6 +59,7 @@ impl NoteDrop {
             loaded_mtime: Some(note.modified),
             dirty_since: None,
             notice: None,
+            follows_title: false,
         }
     }
 
@@ -117,6 +131,12 @@ impl NoteDrop {
             self.dirty_since = None;
             return None;
         }
+        if self.follows_title
+            && let Some(p) = &self.path
+        {
+            // Kept even if the save below fails: the file has moved.
+            self.path = Some(folder.retitle(p, &title_of(&text)));
+        }
         let path = match &self.path {
             Some(p) => p.clone(),
             None => folder.unique_path(&file_stem_for(&title_of(&text)), None),
@@ -130,6 +150,7 @@ impl NoteDrop {
                         self.notice = None;
                     }
                     Saved::Conflict { copy, mtime } => {
+                        self.follows_title = false;
                         self.path = Some(copy.clone());
                         self.loaded_mtime = Some(*mtime);
                         self.notice = Some(CONFLICT_NOTICE.into());
@@ -153,6 +174,7 @@ mod tests {
     use super::*;
     use crate::editor::{Edit, Motion};
     use crate::notes::Folder;
+    use crate::pins::Pins;
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
@@ -229,6 +251,73 @@ mod tests {
             "# Trip / ideas\n- tent\n- stove"
         );
         assert_eq!(fs::read_dir(&f.root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_new_notes_file_follows_its_title() {
+        let (_d, f) = setup();
+        let mut n = NoteDrop::new_note(400.0, 1.0);
+        type_text(&mut n, "Sh", Instant::now());
+        n.flush(&f);
+        type_text(&mut n, "opping\n- milk", Instant::now());
+        n.flush(&f);
+        let p = f.root.join("Shopping.md");
+        assert_eq!(n.path.as_deref(), Some(p.as_path()));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "Shopping\n- milk");
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retitling_keeps_the_pin_and_never_replaces_another_note() {
+        let (_d, f) = setup();
+        fs::create_dir_all(&f.root).unwrap();
+        fs::write(f.root.join("Shopping.md"), "other").unwrap();
+        let mut n = NoteDrop::new_note(400.0, 1.0);
+        type_text(&mut n, "Sh", Instant::now());
+        n.flush(&f);
+        let mut pins = Pins::load(&f.root);
+        pins.toggle("Sh.md");
+        pins.save(&f.root).unwrap();
+        type_text(&mut n, "opping", Instant::now());
+        n.flush(&f);
+        assert_eq!(
+            fs::read_to_string(f.root.join("Shopping.md")).unwrap(),
+            "other"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("Shopping 2.md")).unwrap(),
+            "Shopping"
+        );
+        assert!(!f.root.join("Sh.md").exists());
+        assert!(Pins::load(&f.root).is_pinned("Shopping 2.md"));
+    }
+
+    #[test]
+    fn an_opened_note_keeps_its_file_name() {
+        let (_d, f) = setup();
+        fs::create_dir_all(&f.root).unwrap();
+        fs::write(f.root.join("list.md"), "Old title").unwrap();
+        let note = f.list().unwrap().remove(0);
+        let mut n = NoteDrop::open(&note, 400.0, 1.0);
+        type_text(&mut n, " and more", Instant::now());
+        n.flush(&f);
+        assert_eq!(
+            fs::read_to_string(f.root.join("list.md")).unwrap(),
+            "Old title and more"
+        );
+    }
+
+    #[test]
+    fn a_missing_file_opens_empty_and_saves_there() {
+        let (d, f) = setup();
+        let p = d.path().join("ideas.md");
+        let mut n = NoteDrop::new_at(p.clone(), 400.0, 1.0);
+        assert!(n.flush(&f).is_none(), "nothing typed, nothing written");
+        assert!(!p.exists());
+        type_text(&mut n, "Big idea", Instant::now());
+        n.flush(&f);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "Big idea");
+        assert!(!f.root.exists(), "not put in the notes folder");
     }
 
     #[test]

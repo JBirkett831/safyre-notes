@@ -3,10 +3,11 @@
 
 use std::{
     collections::HashMap,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Instant,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
 use winit::{
@@ -151,6 +152,14 @@ impl App {
             self.notes[&id].gpu.window.focus_window();
             return;
         }
+        let file = path.as_deref().and_then(read_note);
+        if let Some(p) = &path
+            && file.is_none()
+            && p.exists()
+        {
+            eprintln!("safyre-notes: can't open {}", p.display());
+            return;
+        }
         let attrs = Window::default_attributes()
             .with_title("Safyre Notes")
             .with_name(APP_ID, APP_ID)
@@ -166,9 +175,11 @@ impl App {
         let scale = gpu.window.scale_factor() as f32;
         let (_, _, tw, _) =
             note_view::text_rect(note_view::SIZE.0 as f32, note_view::SIZE.1 as f32);
-        let note = match path.as_deref().and_then(read_note) {
-            Some(n) => NoteDrop::open(&n, tw, scale),
-            None => NoteDrop::new_note(tw, scale),
+        let note = match (path, file) {
+            (Some(_), Some(n)) => NoteDrop::open(&n, tw, scale),
+            // Not there yet: an empty note that is saved there.
+            (Some(p), None) => NoteDrop::new_at(p, tw, scale),
+            (None, _) => NoteDrop::new_note(tw, scale),
         };
         gpu.window.set_title(&note.title());
         gpu.window.request_redraw();
@@ -229,6 +240,18 @@ impl App {
         }
         if self.notes.is_empty() && self.home.is_none() {
             el.exit();
+        }
+    }
+
+    /// Ctrl+Q: closes every drop. A note that can't be saved stays open
+    /// (it says why), so nothing typed is lost.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        let ids: Vec<WindowId> = self.notes.keys().copied().collect();
+        for id in ids {
+            self.close(id, el);
+        }
+        if let Some(id) = self.home.as_ref().map(|h| h.gpu.window.id()) {
+            self.close(id, el);
         }
     }
 
@@ -316,10 +339,11 @@ impl App {
         h.gpu.window.request_redraw();
         match &event.logical_key {
             Key::Character(c) if ctrl && c == "n" => self.open(None, el),
-            Key::Character(c) if ctrl && (c == "w" || c == "q") => {
+            Key::Character(c) if ctrl && c == "w" => {
                 let id = h.gpu.window.id();
                 self.close(id, el);
             }
+            Key::Character(c) if ctrl && c == "q" => self.quit(el),
             Key::Character(c) if ctrl && c == "f" => {
                 h.home.menu = None;
             }
@@ -469,7 +493,8 @@ impl App {
         let edit = match &event.logical_key {
             Key::Named(NamedKey::Escape) => return self.close(id, el),
             Key::Character(c) if ctrl => match c.as_str() {
-                "w" | "q" => return self.close(id, el),
+                "w" => return self.close(id, el),
+                "q" => return self.quit(el),
                 "n" => return self.open(None, el),
                 "f" => return self.show_home(el),
                 "a" => Some(Edit::SelectAll),
@@ -529,24 +554,59 @@ impl App {
     }
 }
 
+/// How long Paste waits for the app holding the clipboard.
+const PASTE_WAIT: Duration = Duration::from_secs(1);
+
+/// Copies in the background, so a stuck clipboard never freezes the
+/// drops. One worker does every copy, in order, so the last one wins.
 fn copy_to_clipboard(s: &str) {
-    if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
-        if let Some(mut i) = c.stdin.take() {
-            let _ = i.write_all(s.as_bytes());
-        }
-        let _ = c.wait();
-    }
+    static WORKER: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for s in rx {
+                if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
+                    if let Some(mut i) = c.stdin.take() {
+                        let _ = i.write_all(s.as_bytes());
+                    }
+                    let _ = c.wait();
+                }
+            }
+        });
+        tx
+    });
+    let _ = worker.send(s.to_string());
 }
 
 fn paste_from_clipboard() -> Option<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
-        .output()
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--no-newline", "--type", "text/plain;charset=utf-8"]);
+    run_with_limit(cmd, PASTE_WAIT).filter(|s| !s.is_empty())
+}
+
+/// Runs `cmd` and returns what it printed, giving up (and stopping it)
+/// after `limit`.
+fn run_with_limit(mut cmd: Command, limit: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-        .filter(|s| !s.is_empty())
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = tx.send(out.read_to_end(&mut b).ok().map(|_| b));
+    });
+    let bytes = rx.recv_timeout(limit).ok().flatten();
+    if bytes.is_none() {
+        let _ = child.kill();
+    }
+    let ok = child.wait().ok()?.success();
+    ok.then_some(bytes)
+        .flatten()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 impl ApplicationHandler<Ask> for App {
@@ -683,6 +743,18 @@ impl ApplicationHandler<Ask> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_gives_up_on_a_stuck_clipboard() {
+        let t = Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        assert_eq!(run_with_limit(cmd, Duration::from_millis(200)), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let mut cmd = Command::new("printf");
+        cmd.arg("hi");
+        assert_eq!(run_with_limit(cmd, PASTE_WAIT).as_deref(), Some("hi"));
+    }
 
     #[test]
     fn open_twice_focuses_existing() {
