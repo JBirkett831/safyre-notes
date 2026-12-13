@@ -109,17 +109,49 @@ impl Folder {
     /// `stem.md` in the folder, or `stem 2.md`, `stem 3.md`… if taken.
     /// `except` is the note's own file, which never counts as taken.
     pub fn unique_path(&self, stem: &str, except: Option<&Path>) -> PathBuf {
-        (1..)
-            .map(|i| {
-                let name = if i == 1 {
-                    format!("{stem}.md")
-                } else {
-                    format!("{stem} {i}.md")
-                };
-                self.root.join(name)
-            })
-            .find(|p| Some(p.as_path()) == except || !p.exists())
-            .expect("an unused name")
+        unique_in(&self.root, stem, except)
+    }
+
+    /// Renames a note's file after a new title, in the folder it is in;
+    /// returns the new path. Never replaces another file, even one made a
+    /// moment ago.
+    pub fn rename(&self, path: &Path, new_title: &str) -> io::Result<PathBuf> {
+        let dir = path.parent().unwrap_or(&self.root);
+        let new = unique_in(dir, &file_stem_for(new_title), Some(path));
+        if new != path {
+            // A hard link fails if the name is taken, where rename would
+            // silently replace it. Drives without hard links fall back to
+            // a plain check and rename.
+            match fs::hard_link(path, &new) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || new.exists() => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    fs::rename(path, &new)?;
+                    return Ok(new);
+                }
+            }
+            if let Err(e) = fs::remove_file(path) {
+                let _ = fs::remove_file(&new);
+                return Err(e);
+            }
+        }
+        Ok(new)
+    }
+
+    /// Renames a note after a new title and moves its pin along.
+    pub fn retitle(&self, path: &Path, title: &str) -> io::Result<PathBuf> {
+        let new = self.rename(path, title)?;
+        if new != path && path.parent() == Some(self.root.as_path()) {
+            let mut pins = Pins::load(&self.root);
+            let (old, new_name) = (file_name(path), file_name(&new));
+            if pins.is_pinned(&old) {
+                pins.rename(&old, &new_name);
+                let _ = pins.save(&self.root);
+            }
+        }
+        Ok(new)
     }
 
     /// Writes `text` to `path` atomically (a temp file in the folder, then
@@ -155,53 +187,6 @@ impl Folder {
         Ok(Saved::Written(path.to_path_buf(), mtime))
     }
 
-    /// Renames a note's file after a new title; returns the new path.
-    /// Never replaces another file, even one made a moment ago.
-    pub fn rename(&self, path: &Path, new_title: &str) -> io::Result<PathBuf> {
-        let new = self.unique_path(&file_stem_for(new_title), Some(path));
-        if new != path {
-            // A hard link fails if the name is taken, where rename would
-            // silently replace it. Drives without hard links fall back to
-            // a plain check and rename.
-            match fs::hard_link(path, &new) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || new.exists() => {
-                    return Err(e);
-                }
-                Err(_) => {
-                    fs::rename(path, &new)?;
-                    return Ok(new);
-                }
-            }
-            if let Err(e) = fs::remove_file(path) {
-                let _ = fs::remove_file(&new);
-                return Err(e);
-            }
-        }
-        Ok(new)
-    }
-
-    /// For a note whose file follows its title: renames the file if the
-    /// title changed, moving its pin along. On any failure the note keeps
-    /// its old name.
-    pub fn retitle(&self, path: &Path, title: &str) -> PathBuf {
-        if path.parent() != Some(self.root.as_path()) || !path.exists() {
-            return path.to_path_buf();
-        }
-        match self.rename(path, title) {
-            Ok(new) if new != path => {
-                let mut pins = Pins::load(&self.root);
-                let (old, new_name) = (file_name(path), file_name(&new));
-                if pins.is_pinned(&old) {
-                    pins.rename(&old, &new_name);
-                    let _ = pins.save(&self.root);
-                }
-                new
-            }
-            _ => path.to_path_buf(),
-        }
-    }
-
     /// Moves a note to the Trash (`gio trash`).
     pub fn trash(&self, path: &Path) -> io::Result<()> {
         self.trash_with(path, "gio")
@@ -215,6 +200,22 @@ impl Folder {
             Err(io::Error::other(format!("{gio} trash failed ({status})")))
         }
     }
+}
+
+/// `stem.md` in `dir`, or `stem 2.md`, `stem 3.md`… if taken. `except`
+/// (the note's own file) never counts as taken.
+fn unique_in(dir: &Path, stem: &str, except: Option<&Path>) -> PathBuf {
+    (1..)
+        .map(|i| {
+            let name = if i == 1 {
+                format!("{stem}.md")
+            } else {
+                format!("{stem} {i}.md")
+            };
+            dir.join(name)
+        })
+        .find(|p| Some(p.as_path()) == except || !p.exists())
+        .expect("an unused name")
 }
 
 /// Reads one note file (None: missing, a folder, or unreadable).

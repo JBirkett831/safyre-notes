@@ -14,6 +14,13 @@ pub fn title_of(text: &str) -> String {
     }
 }
 
+/// A note's title: its file name without `.md`.
+pub fn title_of_path(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| NEW_NOTE.to_string())
+}
+
 /// A file name (without `.md`) for a title: no path or shell-awkward
 /// characters, no leading dots (hidden files), spaces collapsed, at most
 /// 80 characters.
