@@ -2,4 +2,6 @@
 //! Notes are plain Markdown files in `~/Documents/Notes`.
 
 pub mod notes;
+pub mod pins;
+pub mod search;
 pub mod title;
